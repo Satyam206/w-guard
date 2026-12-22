@@ -52,7 +52,7 @@ describe("idempotency gate", () => {
     const r1 = await guard.write(E, issueRefund, REFUND);
     expect(r1.status).toBe("succeeded");
     expect(r1.replayed).toBe(false);
-    expect(r1.output).toEqual({ order_id: "o1", refunded: 5000, new_version: 3 });
+    expect(r1.output).toEqual({ order_id: "o1", refunded: 5000, total_refunded: 5000, new_version: 3 });
 
     const r2 = await guard.write(E, issueRefund, REFUND); // caller never saw r1
     expect(r2.status).toBe("succeeded");

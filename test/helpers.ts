@@ -6,6 +6,7 @@ import { createGuard } from "../src/guard.ts";
 import { makeEscalateToHuman, makeSendConfirmation, orderEscalation } from "../src/tools.ts";
 
 const schema = readFileSync(new URL("../src/schema.sql", import.meta.url), "utf8");
+const upgrade = readFileSync(new URL("../src/schema.pg-upgrade.sql", import.meta.url), "utf8");
 
 export const REFUND = { order_id: "o1", amount: 5000, expected_version: 2 };
 export const E = { eventId: "e1" };
@@ -27,6 +28,7 @@ async function pgDb(url: string): Promise<Db> {
     const pool = new Pool({ connectionString: url, max: 10 });
     const db = createPgDb(pool);
     await db.exec(schema);
+    await db.exec(upgrade); // brings a database left by an older version up to date
     pg = { db, end: () => pool.end() };
   }
   return pg.db;
@@ -48,7 +50,9 @@ export async function setup(send?: (orderId: string, message: string) => Promise
   let db: Db;
   if (url) {
     db = await pgDb(url);
-    await db.exec(`DELETE FROM tool_executions; DELETE FROM events; DELETE FROM orders; ${SEED};`);
+    await db.exec(
+      `DELETE FROM tool_executions; DELETE FROM events; DELETE FROM inbox; DELETE FROM refund_budget; DELETE FROM orders; ${SEED};`,
+    );
   } else {
     const sqlite = createSqliteDb();
     sqliteClosers.push(() => sqlite.close());

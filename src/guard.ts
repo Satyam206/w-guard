@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ZodType } from "zod";
 import type { Db } from "./db.ts";
+import { withTimeout } from "./timeout.ts";
 
 export type ReceiptStatus = "succeeded" | "blocked" | "in_doubt" | "in_progress";
 
@@ -25,6 +26,7 @@ export class Reject extends Error {
 
 export interface WriteTool<I = any, O = any> {
   name: string;
+  description?: string; // shown to the LLM when the tool is exposed to it
   input: ZodType<I>;
   output: ZodType<O>;
   subject(input: I): string; // entity this write touches
@@ -33,8 +35,18 @@ export interface WriteTool<I = any, O = any> {
   // Not atomic: the claim is committed first, then the side effect runs (external APIs).
   atomic?: boolean;
   precheck?(db: Db, input: I): Promise<string | null>; // non-null = block with this reason
-  execute(db: Db, input: I): Promise<O>;
+  // Non-atomic tools get a deadline: `signal` aborts on timeout so the call can cancel its request.
+  // A timeout leaves the receipt 'unknown' (in doubt), because the call may still have succeeded.
+  execute(db: Db, input: I, opts?: { signal: AbortSignal }): Promise<O>;
+  timeoutMs?: number; // overrides the guard's toolTimeoutMs for this tool (non-atomic tools only)
+  // Ask the outside world what really happened to an in-doubt call (never re-executes it).
+  reconcile?(db: Db, input: I): Promise<Verdict<O>>;
 }
+
+export type Verdict<O> =
+  | { outcome: "succeeded"; output: O } // the effect happened: settle the receipt as succeeded
+  | { outcome: "not_executed" } // provably did not happen: settle as blocked
+  | { outcome: "unknown" }; // cannot tell: leave it for a human
 
 type DbStatus = "started" | "succeeded" | "blocked" | "unknown";
 interface Row {
@@ -53,6 +65,7 @@ export interface GuardOptions {
   db: Db;
   now?: () => string; // injectable clock
   inProgressTtlMs?: number; // a 'started' row older than this is treated as a crashed run
+  toolTimeoutMs?: number; // deadline for each non-atomic tool call (default 15 s); must be below inProgressTtlMs
   escalation?: {
     tool: WriteTool;
     toInput(info: { subject: string | null; reason: string }): unknown;
@@ -76,6 +89,9 @@ export function createGuard(opts: GuardOptions) {
   const { db } = opts;
   const now = opts.now ?? (() => new Date().toISOString());
   const ttlMs = opts.inProgressTtlMs ?? 60_000;
+  const toolTimeoutMs = opts.toolTimeoutMs ?? 15_000;
+  // Otherwise a call that is merely slow could be declared crashed while it is still running.
+  if (toolTimeoutMs >= ttlMs) throw new Error("toolTimeoutMs must be smaller than inProgressTtlMs");
 
   const fromRow = <O>(row: Row, replayed: boolean): Receipt<O> => ({
     idempotency_key: row.idempotency_key,
@@ -158,7 +174,13 @@ export function createGuard(opts: GuardOptions) {
       const attempt = async (h: Db): Promise<O> => {
         const why = await tool.precheck?.(h, input);
         if (why) throw new Reject(why);
-        const out = tool.output.safeParse(await tool.execute(h, input));
+        // Atomic tools run inside a transaction and are not cut short; external calls get a deadline.
+        const result = tool.atomic
+          ? await tool.execute(h, input)
+          : await withTimeout(tool.timeoutMs ?? toolTimeoutMs, tool.name, (signal) =>
+              tool.execute(h, input, { signal }),
+            );
+        const out = tool.output.safeParse(result);
         if (!out.success) throw new Error("invalid_output");
         return out.data;
       };
@@ -253,5 +275,74 @@ export function createGuard(opts: GuardOptions) {
     return rows.map((r) => fromRow(r, false));
   }
 
-  return { write, journal };
+  // Calls that may or may not have happened: marked 'unknown', or 'started' for longer than the TTL.
+  async function inDoubt(): Promise<Receipt[]> {
+    const rows = await staleRows();
+    return rows.map((r) => ({
+      ...fromRow(r, false),
+      status: "in_doubt" as const,
+      reason: r.reason ?? "stale_in_progress",
+    }));
+  }
+
+  async function staleRows() {
+    const cutoff = new Date(Date.parse(now()) - ttlMs).toISOString();
+    const { rows } = await db.query<Row & { input_json: string }>(
+      `SELECT ${COLS}, input_json FROM tool_executions
+        WHERE status = 'unknown' OR (status = 'started' AND created_at < $1)
+        ORDER BY created_at, idempotency_key`,
+      [cutoff],
+    );
+    return rows;
+  }
+
+  // Settle in-doubt calls using each tool's reconcile hook. Safe to run repeatedly or concurrently:
+  // only a still-open row can be settled, and nothing is ever executed again.
+  async function reconcile(tools: WriteTool[]) {
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const results: Array<{ idempotency_key: string; tool: string; outcome: "succeeded" | "not_executed" | "unknown" | "skipped" }> = [];
+
+    for (const row of await staleRows()) {
+      const tool = byName.get(row.tool);
+      const input = tool?.reconcile ? tool.input.safeParse(JSON.parse(row.input_json)) : undefined;
+      const done = (outcome: "succeeded" | "not_executed" | "unknown" | "skipped") =>
+        results.push({ idempotency_key: row.idempotency_key, tool: row.tool, outcome });
+      if (!tool?.reconcile || !input?.success) {
+        done("skipped");
+        continue;
+      }
+
+      let verdict: Verdict<unknown>;
+      try {
+        verdict = await tool.reconcile(db, input.data);
+      } catch {
+        verdict = { outcome: "unknown" };
+      }
+
+      if (verdict.outcome === "succeeded") {
+        const out = tool.output.safeParse(verdict.output);
+        if (out.success) {
+          await finalize(db, row.idempotency_key, "succeeded", "reconciled", out.data);
+          done("succeeded");
+          continue;
+        }
+      } else if (verdict.outcome === "not_executed") {
+        await finalize(db, row.idempotency_key, "blocked", "reconciled_not_executed", null);
+        done("not_executed");
+        continue;
+      }
+      // Could not tell: make a stale 'started' row visible as 'unknown'.
+      await db.query(
+        `UPDATE tool_executions SET status = 'unknown', reason = 'stale_in_progress'
+          WHERE idempotency_key = $1 AND status = 'started'`,
+        [row.idempotency_key],
+      );
+      done("unknown");
+    }
+    return results;
+  }
+
+  return { write, journal, inDoubt, reconcile };
 }
+
+export type Guard = ReturnType<typeof createGuard>;
