@@ -67,6 +67,52 @@ through `guard.write`. Policy is plain code: the first write that is not `succee
 arguments go back to the model without paging a human. Plug in a real LLM by implementing
 `Model.next(messages)`; tests use a scripted model.
 
+## Standalone `guard()`: protect one irreversible call (one table, no framework)
+
+`src/lite.ts` is independent of everything else in this repo. It needs `pg` and nothing more; copy
+the file plus `sql/001_write_guard.sql` into any project.
+
+```ts
+import { ensureSchema, guard } from "./lite.ts";
+
+await ensureSchema(pool);                                  // once at startup; idempotent, concurrency-safe
+
+const { status, result } = await guard({
+  pool,
+  key: `refund:${orderId}:${amountCents}`,                 // the business intent, not a random id
+  payload: { orderId, amountCents },                       // fingerprinted (sha256 of canonical JSON)
+  fn: () => payments.refund(orderId, amountCents, { idempotencyKey: `refund:${orderId}:${amountCents}` }),
+  reconcile: async () => {                                 // optional: ask the provider what happened
+    const r = await payments.findRefund(orderId, amountCents);
+    return r ? { found: true, result: r } : { found: false };
+  },
+});
+// status: 'executed' (we ran it) | 'replayed' (saved result) | 'reconciled' (provider confirmed it)
+```
+
+`fn` runs at most once per key, ever. What happens to the key:
+
+| Situation | Outcome |
+| --- | --- |
+| first call, `fn` succeeds | recorded `completed`; later calls return the saved result (`replayed`) |
+| same key, different payload | throws `GuardError` `payload_mismatch`; `fn` not called |
+| same key while another call is running | throws `in_progress` (retry shortly); the lease is `leaseMs`, default 30 s |
+| `fn` throws a definite rejection (HTTP 4xx) | recorded `failed_terminal`; your original error is rethrown, replays throw `terminal_failure` |
+| `fn` throws 429 or a refused connection / DNS error | nothing ran: the key is released, a retry may run |
+| `fn` throws anything else (5xx, 408, 409, timeout, reset), or the process dies mid-call | parked `in_doubt`: `fn` is **not** re-run. `reconcile` runs if you gave one (found = `reconciled`), otherwise throws `in_doubt` |
+| `fn` succeeded but saving the result failed | throws `not_recorded` with the result attached; the key then goes `in_doubt` |
+
+`reconcile` returning `found: false` leaves the key in doubt: a timed-out request can still land
+later, so "not found yet" is never treated as "did not happen". Override the error rules with
+`classifyError`. Result values must survive JSON (a `Date` comes back as a string, on first run too).
+Keep `fn` well under `leaseMs`, and pass the same key to the provider as its own idempotency key
+when it supports one: that closes the last gap on the provider's side.
+
+Operating it: `listInDoubt(pool)` returns everything that needs attention (parked calls and running
+calls whose lease lapsed). After checking the provider, `resolve(pool, key, { status: "completed",
+result })` records that it did happen, or `resolve(pool, key, { status: "not_executed" })` clears the
+key so it can run. All time comparisons use the database clock.
+
 ## Webhook signature
 
 Stripe-style, in the `x-signature` header: `t=<unix seconds>,v1=<hex HMAC-SHA256>`, where the HMAC is
@@ -175,7 +221,10 @@ npm test                                              # SQLite, in memory
 TEST_DATABASE_URL=postgres://... npm test             # also runs real-concurrency tests
 ```
 
-Use a disposable database for `TEST_DATABASE_URL`: the tests delete all rows
+The standalone `guard()` tests (`test/lite.test.ts`) also run against `TEST_DATABASE_URL`; they only
+create their own `write_guard_actions` table and use unique keys.
+
+Use a disposable database for `TEST_DATABASE_URL`: the other tests delete all rows
 from `events`, `inbox`, `orders`, `refund_budget` and `tool_executions`. Test files run one at a time
 because they share that database.
 
