@@ -302,8 +302,155 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("guard() on Postgres", () => {
     expect(calls).toBe(1);
   });
 
+  it("blank keys never reach the database", async () => {
+    let calls = 0;
+    const before = (await pool.query("SELECT count(*)::int AS n FROM write_guard_actions")).rows[0].n;
+    for (const blank of ["", "   "]) {
+      await caught(guard({ pool, key: blank, payload: {}, fn: async () => (calls++, 1) }));
+    }
+    expect(calls).toBe(0);
+    expect((await pool.query("SELECT count(*)::int AS n FROM write_guard_actions")).rows[0].n).toBe(before);
+  });
+
+  it("keys: approval-scoped keys keep two same-size partial refunds apart; order+amount keys collide", async () => {
+    const order = `ord-${randomUUID()}`;
+    const sent: string[] = [];
+    const refund = (approvalId: string, amount: number) =>
+      guard({
+        pool,
+        key: `refund:${approvalId}`,
+        payload: { approvalId, order, amount },
+        fn: async () => (sent.push(approvalId), { refunded: amount }),
+      });
+    // Two separate $20 refunds on one order, each with its own approval id: both are sent.
+    const a1 = `appr-${randomUUID()}`;
+    const a2 = `appr-${randomUUID()}`;
+    expect((await refund(a1, 2000)).status).toBe("executed");
+    expect((await refund(a2, 2000)).status).toBe("executed");
+    expect(sent).toEqual([a1, a2]);
+    // A retry of the first approval is a replay, not a third refund.
+    expect((await refund(a1, 2000)).status).toBe("replayed");
+    expect(sent).toHaveLength(2);
+    // The same approval cannot be reused for a different amount.
+    const bad = await caught(refund(a1, 3000));
+    expect(bad instanceof GuardError && bad.code).toBe("payload_mismatch");
+
+    // The anti-pattern, for contrast: with an `order:amount` key the second real refund is swallowed.
+    const legacy = (n: number) =>
+      guard({ pool, key: `refund:${order}:2000`, payload: { order, amount: 2000 }, fn: async () => (sent.push(`legacy${n}`), { n }) });
+    expect((await legacy(1)).status).toBe("executed");
+    expect((await legacy(2)).status).toBe("replayed"); // the week-later refund never happens
+    expect(sent.filter((x) => x.startsWith("legacy"))).toEqual(["legacy1"]);
+  });
+
+  it("reconcileCooldownMs: an in-doubt key is not re-polled inside the cooldown; the first look always runs", async () => {
+    const key = fresh();
+    let fnCalls = 0;
+    let lookups = 0;
+    const call = () =>
+      caught(
+        guard({
+          pool,
+          key,
+          payload: {},
+          reconcileCooldownMs: 60_000,
+          fn: async () => (fnCalls++, Promise.reject(new Error("timeout"))),
+          reconcile: async () => (lookups++, { found: false as const }),
+        }),
+      );
+    const codeOf = (e: unknown) => e instanceof GuardError && e.code;
+    expect(await codeOf(await call())).toBe("in_doubt");
+    expect(lookups).toBe(1); // immediate look after the ambiguous failure is not throttled
+    for (let i = 0; i < 3; i++) expect(await codeOf(await call())).toBe("in_doubt");
+    expect(lookups).toBe(1); // retries inside the cooldown do not touch the provider
+    await pool.query("UPDATE write_guard_actions SET updated_at = NOW() - INTERVAL '1 hour' WHERE key = $1", [key]);
+    expect(await codeOf(await call())).toBe("in_doubt");
+    expect(lookups).toBe(2); // cooldown over: one more look
+    expect(await codeOf(await call())).toBe("in_doubt");
+    expect(lookups).toBe(2);
+    expect(fnCalls).toBe(1); // never re-run, throttled or not
+  });
+
+  it("default (no cooldown) asks the provider on every call; a found result still settles a throttled key", async () => {
+    const key = fresh();
+    let lookups = 0;
+    let found = false;
+    const call = (cooldown?: number) =>
+      caught(
+        guard({
+          pool,
+          key,
+          payload: {},
+          reconcileCooldownMs: cooldown,
+          fn: async () => Promise.reject(new Error("timeout")),
+          reconcile: async () => (lookups++, found ? { found: true as const, result: { id: 9 } } : { found: false as const }),
+        }),
+      );
+    await call();
+    await call();
+    await call();
+    expect(lookups).toBe(3);
+    // Throttled and inside the cooldown: skipped even though the provider now knows about it.
+    await pool.query("UPDATE write_guard_actions SET updated_at = NOW() WHERE key = $1", [key]);
+    found = true;
+    const skipped = await call(60_000);
+    expect(skipped instanceof GuardError && skipped.code).toBe("in_doubt");
+    expect(lookups).toBe(3);
+    await pool.query("UPDATE write_guard_actions SET updated_at = NOW() - INTERVAL '1 hour' WHERE key = $1", [key]);
+    const settled = await guard({
+      pool,
+      key,
+      payload: {},
+      reconcileCooldownMs: 60_000,
+      fn: async () => Promise.reject(new Error("never")),
+      reconcile: async () => (lookups++, { found: true as const, result: { id: 9 } }),
+    });
+    expect(settled).toEqual({ status: "reconciled", result: { id: 9 } });
+  });
+
+  it("a crashed owner's first reconcile is not throttled by the cooldown", async () => {
+    const key = fresh();
+    let calls = 0;
+    void guard({ pool, key, payload: {}, leaseMs: 200, fn: () => (calls++, new Promise<never>(() => {})) });
+    let out: unknown;
+    for (let i = 0; i < 50; i++) {
+      await sleep(100);
+      out = await guard({
+        pool,
+        key,
+        payload: {},
+        reconcileCooldownMs: 60_000,
+        fn: async (): Promise<unknown> => (calls++, 1),
+        reconcile: async () => ({ found: true as const, result: { id: 5 } }),
+      }).catch((e: unknown) => e);
+      if (!(out instanceof GuardError && out.code === "in_progress")) break;
+    }
+    expect(out).toEqual({ status: "reconciled", result: { id: 5 } });
+    expect(calls).toBe(1);
+  });
+
+  it("resolve(): 'completed' makes later calls replay it; 'not_executed' deletes the record so fn runs again", async () => {
+    const done = fresh();
+    const reset = fresh();
+    const boom = async () => Promise.reject(new Error("timeout"));
+    await caught(guard({ pool, key: done, payload: {}, fn: boom }));
+    await caught(guard({ pool, key: reset, payload: {}, fn: boom }));
+    expect(await resolve(pool, done, { status: "completed", result: { id: 1 } })).toBe(true);
+    expect(await resolve(pool, reset, { status: "not_executed" })).toBe(true);
+    expect(await resolve(pool, done, { status: "not_executed" })).toBe(false); // settled keys are not "open"
+    let calls = 0;
+    expect(await guard({ pool, key: done, payload: {}, fn: async () => (calls++, { id: 2 }) })).toEqual({ status: "replayed", result: { id: 1 } });
+    expect(calls).toBe(0);
+    expect((await guard({ pool, key: reset, payload: {}, fn: async () => (calls++, { id: 3 }) })).status).toBe("executed");
+    expect(calls).toBe(1); // the escape hatch really does allow a second execution
+  });
+
   it("validates its inputs", async () => {
-    expect(await caught(guard({ pool, key: "", payload: {}, fn: async () => 1 }))).toBeInstanceOf(TypeError);
+    for (const blank of ["", " ", "\t\n  "]) {
+      expect(await caught(guard({ pool, key: blank, payload: {}, fn: async () => 1 }))).toBeInstanceOf(TypeError);
+    }
+    expect(await caught(guard({ pool, key: fresh(), payload: {}, fn: async () => 1, reconcileCooldownMs: -1 }))).toBeInstanceOf(TypeError);
+    expect(await caught(guard({ pool, key: fresh(), payload: {}, fn: async () => 1, reconcileCooldownMs: 1.5 }))).toBeInstanceOf(TypeError);
     expect(await caught(guard({ pool, key: fresh(), payload: {}, fn: async () => 1, leaseMs: 0 }))).toBeInstanceOf(TypeError);
     expect(await caught(guard({ pool, key: fresh(), payload: undefined, fn: async () => 1 }))).toBeInstanceOf(TypeError);
   });

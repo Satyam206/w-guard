@@ -4,14 +4,24 @@
 //   await ensureSchema(pool);                       // once, at startup
 //   const { status, result } = await guard({
 //     pool,
-//     key: `refund:${orderId}:${amountCents}`,      // the business intent, not a random id
-//     payload: { orderId, amountCents },            // fingerprinted; same key + other payload = error
+//     key: `refund:${refundApprovalId}`,            // one key per APPROVED action (see "Keys" below)
+//     payload: { refundApprovalId, orderId, amountCents }, // fingerprinted; same key + other payload = error
 //     fn: () => payments.refund(orderId, amountCents),
 //     reconcile: async () => { ... },               // optional: ask the provider what really happened
 //   });
 //
 // Guarantee: fn runs at most once per key, ever. A call whose outcome is unknown (timeout, crash,
 // 5xx) is parked as 'in_doubt' and is never run again automatically.
+//
+// Keys: the key names ONE approved action, and every retry of that action must reuse it. Give each
+// approval its own id (refundApprovalId, intent id, ...) and put it in the key. Do NOT build the key
+// from `orderId + amount`: two separate $20 partial refunds on one order a week apart would get the
+// same key, and the second one would be silently "replayed" as the first and never sent. Also put
+// the approval id in `payload`, so a retry stays bound to the approval it started with.
+//
+// Layer 1 (this file): stops blind retries and replays of ONE key. Layer 2 (yours, upstream):
+// decides whether an approval may exist at all: refund ledger, remaining refundable amount, caps,
+// one approver per order. guard() cannot stop two different approvals for the same order.
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 
@@ -47,12 +57,23 @@ export type ErrorClass =
 
 export interface GuardOptions<T> {
   pool: Pool;
-  key: string; // deterministic business-intent key
-  payload: unknown; // normalized args to fingerprint (must be JSON-like)
+  // One key per approved action, reused by every retry of it, e.g. `refund:${refundApprovalId}`.
+  // Not `orderId:amount`: that collides for two separate refunds of the same size. Not blank.
+  key: string;
+  // Args to fingerprint (JSON-like). Include the approval id so a retry stays bound to its approval;
+  // the same key with a different payload is refused (payload_mismatch).
+  payload: unknown;
   fn: () => Promise<T>; // the side effect; its result must survive JSON
   // Optional read-back for in-doubt actions: found => the effect happened (result returned,
-  // status 'reconciled'); not found => stays in doubt. NEVER re-runs fn.
+  // status 'reconciled'); not found => stays in doubt. NEVER re-runs fn. `found: false` does NOT mean
+  // "safe to retry": providers lag behind their own writes, so a lookup right after a timeout can
+  // miss a refund that is about to appear.
   reconcile?: () => Promise<{ found: true; result: T } | { found: false }>;
+  // Minimum gap between reconcile calls for a key that is ALREADY in doubt, so callers retrying in a
+  // loop do not hammer a rate-limited provider status API. Default 0 = ask on every call. The first
+  // look right after an ambiguous failure, and the first after a crashed owner's lease lapses, always
+  // runs. Tracked in `updated_at` (no schema change); best-effort across processes.
+  reconcileCooldownMs?: number;
   leaseMs?: number; // how long a running call is believed alive. default 30_000. Keep fn well under it.
   classifyError?: (err: unknown) => ErrorClass; // default: defaultClassifyError
 }
@@ -175,6 +196,13 @@ const PARK = `UPDATE write_guard_actions
    SET status = 'in_doubt', error_text = $3, updated_at = NOW()
  WHERE key = $1 AND lease_owner = $2 AND status = 'pending'`;
 
+// Atomically takes the right to reconcile an already-in-doubt key (at most one caller per cooldown).
+const COOLDOWN_CLAIM = `UPDATE write_guard_actions
+   SET updated_at = NOW()
+ WHERE key = $1 AND status = 'in_doubt' AND updated_at <= NOW() - ($2::int * INTERVAL '1 millisecond')`;
+
+const TOUCH = `UPDATE write_guard_actions SET updated_at = NOW() WHERE key = $1 AND status = 'in_doubt'`;
+
 const RELEASE = `DELETE FROM write_guard_actions
  WHERE key = $1 AND lease_owner = $2 AND status IN ('pending', 'in_doubt')`;
 
@@ -194,7 +222,9 @@ interface Row {
 
 export async function guard<T>(opts: GuardOptions<T>): Promise<GuardResult<T>> {
   const { pool, key } = opts;
-  if (!key) throw new TypeError("guard: key is required");
+  if (typeof key !== "string" || !key.trim()) throw new TypeError("guard: key must be a non-blank string");
+  const cooldownMs = opts.reconcileCooldownMs ?? 0;
+  if (!Number.isInteger(cooldownMs) || cooldownMs < 0) throw new TypeError("guard: reconcileCooldownMs must be an integer >= 0");
   const leaseMs = opts.leaseMs ?? 30_000;
   if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("guard: leaseMs must be a positive number");
   const classify = opts.classifyError ?? defaultClassifyError;
@@ -202,12 +232,20 @@ export async function guard<T>(opts: GuardOptions<T>): Promise<GuardResult<T>> {
   const owner = randomUUID();
 
   // We know what happened (or know we cannot know): decide, record, and answer.
-  const park = async (cause: unknown, why: string): Promise<GuardResult<T>> => {
-    if (opts.reconcile) {
+  // `repeat` = this key was already in doubt before this call: the reconcile cooldown applies.
+  const park = async (cause: unknown, why: string, repeat = false): Promise<GuardResult<T>> => {
+    const cooled = repeat && cooldownMs > 0;
+    let mayAsk = !!opts.reconcile;
+    if (mayAsk && cooled) {
+      mayAsk = (await pool.query(COOLDOWN_CLAIM, [key, cooldownMs]).catch(() => null))?.rowCount === 1;
+    }
+    if (opts.reconcile && mayAsk) {
+      const missed = () => (cooldownMs > 0 && !repeat ? pool.query(TOUCH, [key]).catch(() => {}) : undefined);
       let found: { found: true; result: T } | { found: false };
       try {
         found = await opts.reconcile();
       } catch (e) {
+        await missed();
         throw new GuardError("in_doubt", key, `guard: ${why}; reconcile failed (${errorText(e)}). fn was not re-run`, { cause: e });
       }
       if (found.found) {
@@ -220,6 +258,7 @@ export async function guard<T>(opts: GuardOptions<T>): Promise<GuardResult<T>> {
         }
         return { status: "reconciled", result: stored };
       }
+      await missed();
     }
     throw new GuardError("in_doubt", key, `guard: ${why}; the action may or may not have happened, fn was not re-run`, { cause });
   };
@@ -261,6 +300,7 @@ export async function guard<T>(opts: GuardOptions<T>): Promise<GuardResult<T>> {
     }
   };
 
+  let justExpired = false; // we just parked a crashed owner's row: its first reconcile is not throttled
   for (let attempt = 0; attempt < 5; attempt++) {
     const claimed = await pool.query(CLAIM, [key, hash, owner, leaseMs]);
     if (claimed.rowCount === 1) return run();
@@ -277,10 +317,10 @@ export async function guard<T>(opts: GuardOptions<T>): Promise<GuardResult<T>> {
       case "failed_terminal":
         throw new GuardError("terminal_failure", key, `guard: this action failed terminally before (${row.error_text ?? "no detail"})`);
       case "in_doubt":
-        return park(undefined, row.error_text ?? "a previous call ended with an unknown outcome");
+        return park(undefined, row.error_text ?? "a previous call ended with an unknown outcome", !justExpired);
       case "pending":
         if (!row.lease_expired) throw new GuardError("in_progress", key, "guard: another call for this key is still running");
-        await pool.query(EXPIRE, [key]); // its owner is presumed dead; the outcome is unknown, never retried
+        justExpired = (await pool.query(EXPIRE, [key])).rowCount === 1; // owner presumed dead; outcome unknown, never retried
         continue; // re-read: now 'in_doubt'
     }
   }
@@ -310,7 +350,11 @@ export async function listInDoubt(pool: Pool): Promise<InDoubtRow[]> {
 
 // A human checked the provider and settles the question. Returns false if the key is not open.
 //   { status: 'completed', result }  the action did happen: later calls replay this result
-//   { status: 'not_executed' }       it did not happen: the key is cleared so a call may run it
+//   { status: 'not_executed' }       MANUAL ESCAPE HATCH. It deletes the record, so the next guard()
+//                                    call with this key WILL run fn again. Use it only after the
+//                                    provider has confirmed (their support can trace the original
+//                                    request) that the first attempt never took effect and never will.
+//                                    "Not found yet" in a status lookup is not that confirmation.
 export async function resolve(
   pool: Pool,
   key: string,
