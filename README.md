@@ -46,6 +46,107 @@ resolves it).
 It prints what happened and exits 1 if any check fails. It only writes `write_guard_actions` rows
 and removes them at the end. Use a scratch database.
 
+The failure that motivates all of this has its own reproducible demo, next.
+
+## Reproduce the crash-and-retry failure
+
+A worker asks a payment provider for a refund. The provider processes it. The worker crashes before
+it saves the result, and the job is retried. The retry cannot tell the first call worked.
+`examples/crash-retry.ts` reproduces exactly this and shows what happens with and without
+`guard()`. It is a demonstration of one failure mode. It is not a certification that a system is
+safe.
+
+### Install and run
+
+Requirements: Node 22.13 or newer, and a **scratch** Postgres database (the script only writes
+`write_guard_actions` rows and deletes its own at the end, but do not point it at a database you
+care about). No API keys, no network calls, no provider account.
+
+```
+git clone <this-repository-url> write-guard
+cd write-guard
+npm install
+```
+
+Then set `DATABASE_URL` and run it. macOS and Linux:
+
+```
+DATABASE_URL=postgres://user:pass@localhost:5432/scratch npm run crash-retry
+```
+
+Windows `cmd`:
+
+```
+set DATABASE_URL=postgres://user:pass@localhost:5432/scratch
+npm run crash-retry
+```
+
+PowerShell: `$env:DATABASE_URL="postgres://user:pass@localhost:5432/scratch"; npm run crash-retry`.
+The script also reads a `.env` file, so a `DATABASE_URL` in `.env` is used if the variable is not
+set in your shell. No local Postgres? `docker run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432
+postgres:16` gives you one at `postgres://postgres:pw@localhost:5432/postgres`.
+
+### The three scenarios
+
+All three run the same job against a fake provider that counts how many times it really executed a
+refund. The provider has no idempotency of its own, so you see what the guard does by itself.
+
+- **A. No protection.** The job calls the provider, then crashes before saving. The retry calls the
+  provider again.
+- **B. `guard()`, no `reconcile`.** Same crash, injected after the provider call returns and before
+  `guard()` can record the result. The retry is blocked while the dead worker's lease is live, then
+  the key becomes `in_doubt` and `fn` is never run again. The outcome is unknown and waits for a
+  person to check the provider.
+- **C. `guard()` with `reconcile`.** Same crash. When the retry finds the key in doubt it calls your
+  `reconcile` lookup, which finds the refund at the provider by approval id and settles it as
+  `reconciled`. The provider is still called once.
+
+### Measured output
+
+This is the output of one run, against a hosted Postgres (Neon) with the real `pg` driver. The
+counts are what the script measured, not estimates:
+
+```
+Worker crashes after the provider processed the refund, before saving the result. The job is retried.
+
+                            A. No protection   B. guard(), no reconcile          C. guard() + reconcile
+  Job attempts              2                  2                                 2
+  External executions       2                  1                                 1
+  Customer refunded twice   Yes                No                                No
+  Result after the retry    saved              in_doubt (held for an operator)   reconciled
+
+Measured in this run, against a fake provider with no idempotency of its own.
+  A: the retry cannot tell the first call worked, so it refunds again.
+  B: the retry is blocked. The outcome is UNKNOWN and still needs a human to check the provider.
+  C: the retry is blocked, and the reconcile lookup you supply finds the refund and settles it.
+The guard does not know what the provider did. It refuses to guess, and reconcile (or a person) establishes the answer.
+
+Checks passed: A refunded twice; B and C executed once.
+```
+
+The script exits with code 1 if the counts differ from this pattern. The counts are deterministic;
+column widths may differ if the labels change. If your `DATABASE_URL` has `sslmode=require`, `pg`
+prints an SSL-mode warning before the table. It is unrelated to this demo; use `sslmode=verify-full`
+to silence it.
+
+### Limitations
+
+- **The crash is simulated inside one process.** The database write that would record the result
+  never completes and the call is abandoned. That leaves the same database state a killed process
+  would, but it is not a real process kill.
+- **The provider is fake.** Real providers differ: some accept an idempotency key, some have
+  list endpoints that lag their own writes. In real use you would also send the same key to the
+  provider. The demo leaves that out on purpose.
+- **`guard()` does not know what the provider did.** In B it refuses to guess and the outcome is
+  unresolved until someone checks. In C the answer comes from a `reconcile` lookup that you write.
+  `found: false` from that lookup is never safe to treat as "did not happen".
+- **It shows one failure mode.** It does not cover a wrong key (see "Keys and collisions"), two
+  different approvals refunding the same order (Layer 2), or any other part of your system.
+- **Timing is shortened for the demo.** The lease is 400 ms so you do not wait 30 s. Real
+  deployments should keep the default and size `leaseMs` to the slowest realistic call.
+- **Postgres only.** It has been run on local Postgres 16 and on Neon. Other versions and hosts are
+  untested.
+
 ## Quick start (Path A)
 
 ```ts
@@ -174,3 +275,7 @@ The repo also contains a reference service built around a refund agent: signed w
 background worker with retries and dead letters, refund caps, timeouts, escalation and a journal CLI.
 It has its own guard (`src/guard.ts`), does not use `lite.ts`, and is optional. Everything about it,
 including the production checklist, is in [`docs/full-service.md`](docs/full-service.md).
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).

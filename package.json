@@ -3,14 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env --experimental-strip-types src/main.ts",
     "journal": "node --env-file-if-exists=.env --experimental-strip-types scripts/journal.ts",
     "demo": "node --env-file-if-exists=.env --experimental-strip-types examples/demo.ts",
-    "webhook":"node --env-file-if-exists=.env --experimental-strip-types scripts/send-webhook.ts"
+    "crash-retry": "node --env-file-if-exists=.env --experimental-strip-types examples/crash-retry.ts",
+    "webhook": "node --env-file-if-exists=.env --experimental-strip-types scripts/send-webhook.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.60.0",
@@ -24,5 +27,6 @@
     "@types/pg": "^8.11.0",
     "typescript": "^5.8.0",
     "vitest": "^3.2.0"
-  }
+  },
+  "license": "MIT"
 }
