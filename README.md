@@ -3,6 +3,20 @@
 A Postgres-backed idempotency guard for risky, irreversible calls such as refunds. `src/lite.ts` is
 the default entry point.
 
+**Reproduce the failure first.** A worker crashes after a payment provider processed a refund but
+before it saved the result, and the job is retried. This runs it with and without the guard and
+prints the counts. It needs Node 22.13+ and any scratch Postgres (no API keys, no provider account):
+
+```
+docker run -d --rm --name wg-pg -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:16   # or use your own scratch database
+npm install
+DATABASE_URL=postgres://postgres:pw@localhost:5432/postgres npm run crash-retry
+```
+
+Wait a few seconds after starting the container before running the last line. Windows `cmd`,
+PowerShell, the three scenarios, the expected output and the limitations are in
+[Reproduce the crash-and-retry failure](#reproduce-the-crash-and-retry-failure).
+
 ## With vs. without write-guard
 
 You ask a payment provider for a refund and the request times out. You cannot tell whether it went
@@ -30,6 +44,18 @@ refunding the same order (Layer 2, below).
   `sql/001_write_guard.sql` into your project.
 - **Path B: full service.** Webhook receiver, background worker, a reference refund agent, refund
   caps and a journal CLI. It has its own guard (`src/guard.ts`) and does not use `lite.ts`.
+
+## Where things are
+
+| Path | What it is |
+| --- | --- |
+| `src/lite.ts` | the standalone guard (the thing to copy into your project) |
+| `sql/001_write_guard.sql` | its one table, for your migrations (or call `ensureSchema(pool)`) |
+| `examples/crash-retry.ts` | `npm run crash-retry`: crash after the provider succeeded, then retry; with and without the guard |
+| `examples/demo.ts` | `npm run demo`: five scenarios (double submit, concurrency, two partial refunds, timeouts) |
+| `examples/reconcile-stripe.md` | copy-paste pattern for the `reconcile` lookup |
+| `test/lite.test.ts` | tests for `lite.ts` (the Postgres ones need `TEST_DATABASE_URL`) |
+| `docs/full-service.md` | optional reference service: webhook, worker, refund caps (does not use `lite.ts`) |
 
 ## See it work
 
