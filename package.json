@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env --experimental-strip-types src/main.ts",
     "journal": "node --env-file-if-exists=.env --experimental-strip-types scripts/journal.ts",
+    "demo": "node --env-file-if-exists=.env --experimental-strip-types examples/demo.ts",
     "webhook":"node --env-file-if-exists=.env --experimental-strip-types scripts/send-webhook.ts"
   },
   "dependencies": {
