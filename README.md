@@ -1,7 +1,30 @@
 # write-guard
 
-A Postgres-backed idempotency guard for risky, irreversible calls such as refunds. `src/lite.ts` is
-the default entry point.
+**Make external actions retry-safe without rebuilding execution and recovery infrastructure for
+every workflow.**
+
+write-guard is a Postgres-backed guard you wrap around a call that must not silently run twice or
+be lost: a refund, an email, an invoice operation, a webhook, an external API call. It packages the
+bookkeeping that is otherwise rebuilt for each integration:
+
+- **Duplicate execution prevention.** Repeated calls with the same key and payload reuse the
+  recorded result rather than independently executing the action again.
+- **Execution tracking.** A row per action with its status, a fingerprint of the payload, and the
+  saved result.
+- **Concurrency handling.** Simultaneous callers of one key are sorted out in the database: one runs
+  it, the others get `in_progress` or the saved result.
+- **Uncertain-outcome management.** A timeout, 5xx or crash is recorded as `in_doubt` and is never
+  blindly re-run.
+- **Recovery and reconciliation.** A `reconcile` hook you supply, plus `listInDoubt` and `resolve`
+  for operators.
+
+What it saves is engineering and maintenance effort: the lease, crash and retry edge cases. The
+execution logic lives in one reusable file (`src/lite.ts`) and one Postgres table. The repository
+also includes tests for concurrency, crashes and retry behaviour. What it does not do: guarantee
+exactly-once execution, or make an integration safe by itself. You still choose the key, and for an
+unknown outcome you supply the lookup or a person checks. See [Limitations](#limitations) and [the guarantee](#what-the-guarantee-is-and-is-not).
+
+New here? Go to [Start here](#start-here-pick-your-path).
 
 **Reproduce the failure first.** A worker crashes after a payment provider processed a refund but
 before it saved the result, and the job is retried. This runs it with and without the guard and
@@ -30,26 +53,78 @@ bookkeeping around any function.
 | Same key reused with a different amount or order | store and compare a fingerprint | `payload_mismatch`, `fn` not called |
 | Process dies mid-call | a lease or heartbeat, and a decision on what "stale" means | the lease uses the database clock; a lapsed lease becomes `in_doubt`, never a re-run |
 | Timeout, 5xx, reset | decide case by case whether retrying is safe | parked as `in_doubt`; `fn` is never re-run automatically |
-| 429, connection refused, DNS failure | know that nothing ran, then release the claim | key released; a retry may run |
+| 429, connection refused, DNS failure | know that nothing ran, then release the claim | by default (`classifyError`), these are treated as "did not run": key released, a retry may run. This is a heuristic about the error, not something the library can confirm; override `classifyError` if your provider behaves differently |
 | Finding out what happened | ad hoc scripts | a `reconcile` hook (you write the lookup), `reconcileCooldownMs`, `listInDoubt`, `resolve` |
 
 What it does not do: choose a correct key for you (see "Keys and collisions"), write the provider
 lookup for `reconcile`, alert anyone about in-doubt keys, or stop two different approvals from
 refunding the same order (Layer 2, below).
 
-## Pick your path
+## Where it applies
 
-- **Path A (default): `src/lite.ts`.** One Postgres table (`write_guard_actions`), `pg` and
-  `node:crypto` only. No LLM, webhooks or provider SDKs. Copy `src/lite.ts` and
-  `sql/001_write_guard.sql` into your project.
-- **Path B: full service.** Webhook receiver, background worker, a reference refund agent, refund
-  caps and a journal CLI. It has its own guard (`src/guard.ts`) and does not use `lite.ts`.
+The example throughout this README is a refund, because it is the clearest case of an action that
+hurts if it runs twice or is lost. The same pattern (wrap the call, key it by the business action,
+settle unknown outcomes) applies to other external actions:
+
+| Action | Key it by | Worth knowing |
+| --- | --- | --- |
+| Refunds, payouts | the approval id | the worked example here; `reconcile` looks the refund up at the provider |
+| Sending an email or notification | your message or notification id | an unknown outcome can only be settled automatically if your email provider lets you look up a send by your id; otherwise a person decides |
+| Invoice operations (create, send, void) | the business document id | check whether the invoicing API already offers its own idempotency key and use it too |
+| CRM updates | record id plus the change id | setting a field to a fixed value is often safe to repeat already; the guard matters most for creates, increments and anything that notifies someone |
+| Shopify or other e-commerce platform actions | the order or fulfilment id | verify in the platform's API what it lets you look up before relying on `reconcile` |
+| Sending webhooks | the event id | pass the same id to the receiver so it can deduplicate too |
+| Other external API operations | a stable identifier that uniquely identifies one intended action | see "Keys and collisions" |
+| Mutations of your own database | not the best fit | `lite.ts` records the result in a separate write after your call. For your own Postgres, do the change and its record in one transaction; `src/guard.ts` does that for tools marked `atomic` |
+
+This list is a set of applications of the same pattern, not a list of tested integrations. The repo
+ships only the refund example, run against a fake provider. An action is not automatically safe
+because it appears here. It depends on a key that identifies the action, on a lookup or a person for
+unknown outcomes, and on the provider's own idempotency where it has one, which can work better than
+this guard (see [When write-guard helps, and when it does not](#when-write-guard-helps-and-when-it-does-not)).
+
+## Start here: pick your path
+
+**Start with `src/lite.ts`.** It is the recommended starting point: one Postgres table
+(`write_guard_actions`), `pg` and `node:crypto` only, wrapped around any async function in your own
+code. `src/guard.ts` is the fuller reference implementation used by the refund-agent service in this
+repo. Use it as something to study or adapt, not as the default.
+
+| | `src/lite.ts` (recommended) | `src/guard.ts` (reference implementation) |
+| --- | --- | --- |
+| What you wrap | any async function: `guard({ pool, key, payload, fn })` | a typed write tool: `createGuard({ db }).write({ eventId }, tool, input)` |
+| Dependencies | `pg`, `node:crypto` | `zod` and the repo's `Db` adapter (Postgres or SQLite) |
+| Storage | one table, `write_guard_actions` | `tool_executions` and the other tables in `src/schema.sql` |
+| Key | you choose it (`refund:${approvalId}`) | derived from the event id, tool and canonical input, unless you pass `idempotencyKey` |
+| Tool definition | none | a `WriteTool`: zod input and output schemas, `subject`, and optional `requires`, `precheck`, `atomic`, `reconcile`, `timeoutMs` |
+| Uncertain outcomes | `in_doubt`, `reconcile`, `reconcileCooldownMs`, `listInDoubt`, `resolve` | receipts go `in_doubt`; per-tool `reconcile`; `guard.reconcile()` and `guard.inDoubt()` |
+| Beyond that | payload fingerprint check, error classification (`classifyError`) | a `precheck` hook (the refund tool uses it for a stale-state check), prerequisite ordering between tools, atomic local-DB writes, escalation, a per-event journal |
+| Tests | `test/lite.test.ts`, `test/crash.kill.test.ts` | `test/guard.test.ts` and the other service tests |
+
+The two do not share code: `lite.ts` does not import `guard.ts`, and the service does not use
+`lite.ts`. The full service is described in [`docs/full-service.md`](docs/full-service.md).
+
+### First integration, step by step
+
+1. **Copy two files** into your project: `src/lite.ts` and `sql/001_write_guard.sql`. Make sure
+   `pg` is installed (`npm install pg`).
+2. **Create the table.** Call `ensureSchema(pool)` once at startup, or run the SQL file in your own
+   migrations ([Quick start](#quick-start-path-a)).
+3. **Wrap one call and choose its key.** Use one key per approved action, never `orderId + amount`
+   ([Keys and collisions](#keys-and-collisions)).
+4. **Handle every outcome.** Some are returned and some are thrown; copy the handler in
+   [Handling every outcome](#handling-every-outcome).
+5. **Decide who settles `in_doubt` keys,** with a `reconcile` lookup or an operator using
+   `listInDoubt` and `resolve` ([In doubt](#in-doubt-reconcile-cooldown-and-resolve)).
+6. **See the behavior first, if you like:** `npm run crash-retry` and `npm run demo` need only a
+   scratch Postgres.
 
 ## Where things are
 
 | Path | What it is |
 | --- | --- |
 | `src/lite.ts` | the standalone guard (the thing to copy into your project) |
+| `src/guard.ts` | the fuller reference implementation used by the refund-agent service (does not share code with `lite.ts`) |
 | `sql/001_write_guard.sql` | its one table, for your migrations (or call `ensureSchema(pool)`) |
 | `examples/crash-retry.ts` | `npm run crash-retry`: crash after the provider succeeded, then retry; with and without the guard |
 | `examples/demo.ts` | `npm run demo`: five scenarios (double submit, concurrency, two partial refunds, timeouts) |
