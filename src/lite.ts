@@ -10,8 +10,11 @@
 //     reconcile: async () => { ... },               // optional: ask the provider what really happened
 //   });
 //
-// Guarantee: fn runs at most once per key, ever. A call whose outcome is unknown (timeout, crash,
-// 5xx) is parked as 'in_doubt' and is never run again automatically.
+// Guarantee (not exactly-once): a call whose outcome is unknown (timeout, crash, 5xx) is parked as
+// 'in_doubt' and fn is never run again automatically for that key. fn can run again for a key only
+// if the provider rejected the call before processing it (429, connection refused: the key is
+// released) or an operator clears it with resolve(..., 'not_executed'). It relies on the key
+// identifying the action, the row still existing, and all callers sharing one database.
 //
 // Keys: the key names ONE approved action, and every retry of that action must reuse it. Give each
 // approval its own id (refundApprovalId, intent id, ...) and put it in the key. Do NOT build the key
@@ -348,13 +351,19 @@ export async function listInDoubt(pool: Pool): Promise<InDoubtRow[]> {
   return rows as InDoubtRow[];
 }
 
-// A human checked the provider and settles the question. Returns false if the key is not open.
+// A human checked the provider and settles the question. Returns false if the key is not open
+// (in doubt, or for 'not_executed' also terminally failed).
 //   { status: 'completed', result }  the action did happen: later calls replay this result
 //   { status: 'not_executed' }       MANUAL ESCAPE HATCH. It deletes the record, so the next guard()
 //                                    call with this key WILL run fn again. Use it only after the
 //                                    provider has confirmed (their support can trace the original
 //                                    request) that the first attempt never took effect and never will.
 //                                    "Not found yet" in a status lookup is not that confirmation.
+//                                    Also clears a 'failed_terminal' key (a rejection that was recorded
+//                                    as final), for example after an expired API key is replaced. Same
+//                                    rule: only after you know the rejected call did not take effect.
+//                                    A 'completed' key is never cleared. resolve 'completed' still
+//                                    applies to in-doubt keys only.
 export async function resolve(
   pool: Pool,
   key: string,
@@ -369,6 +378,6 @@ export async function resolve(
             WHERE key = $1 AND ${open}`,
           [key, JSON.stringify(roundTrip(outcome.result) ?? null)],
         )
-      : await pool.query(`DELETE FROM write_guard_actions WHERE key = $1 AND ${open}`, [key]);
+      : await pool.query(`DELETE FROM write_guard_actions WHERE key = $1 AND (${open} OR status = 'failed_terminal')`, [key]);
   return r.rowCount === 1;
 }

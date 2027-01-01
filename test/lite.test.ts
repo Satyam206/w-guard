@@ -302,6 +302,39 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("guard() on Postgres", () => {
     expect(calls).toBe(1);
   });
 
+  it("resolve(not_executed) also clears a terminal failure (e.g. a 401 before credentials were fixed); completed keys are never cleared", async () => {
+    const key = fresh();
+    let calls = 0;
+    const rejected = async () => (calls++, Promise.reject(Object.assign(new Error("invalid api key"), { status: 401 })));
+    await caught(guard({ pool, key, payload: {}, fn: rejected }));
+    const sticky = await caught(guard({ pool, key, payload: {}, fn: async () => (calls++, 1) }));
+    expect(sticky instanceof GuardError && sticky.code).toBe("terminal_failure"); // default behaviour unchanged
+    expect(await resolve(pool, key, { status: "completed", result: { id: 1 } })).toBe(false); // not for terminal rows
+    expect(await resolve(pool, key, { status: "not_executed" })).toBe(true); // the operator fixed the credentials
+    expect((await guard({ pool, key, payload: {}, fn: async () => (calls++, { ok: 1 }) })).status).toBe("executed");
+    expect(calls).toBe(2);
+
+    // A completed key is not open: the escape hatch must not delete it.
+    expect(await resolve(pool, key, { status: "not_executed" })).toBe(false);
+    expect((await guard({ pool, key, payload: {}, fn: async () => (calls++, { ok: 2 }) })).status).toBe("replayed");
+    expect(calls).toBe(2);
+  });
+
+  it("classifyError override: treating 401/403 as not_executed releases the key so a retry can run", async () => {
+    const key = fresh();
+    let calls = 0;
+    const classifyError = (e: unknown) => {
+      const st = (e as { status?: number }).status;
+      return st === 401 || st === 403 ? ("not_executed" as const) : defaultClassifyError(e);
+    };
+    const first = await caught(
+      guard({ pool, key, payload: {}, classifyError, fn: async () => (calls++, Promise.reject(Object.assign(new Error("expired"), { status: 401 }))) }),
+    );
+    expect((first as { status?: number }).status).toBe(401); // original error rethrown
+    expect((await guard({ pool, key, payload: {}, classifyError, fn: async () => (calls++, { ok: 1 }) })).status).toBe("executed");
+    expect(calls).toBe(2);
+  });
+
   it("blank keys never reach the database", async () => {
     let calls = 0;
     const before = (await pool.query("SELECT count(*)::int AS n FROM write_guard_actions")).rows[0].n;

@@ -14,7 +14,7 @@ DATABASE_URL=postgres://postgres:pw@localhost:5432/postgres npm run crash-retry
 ```
 
 Wait a few seconds after starting the container before running the last line. Windows `cmd`,
-PowerShell, the three scenarios, the expected output and the limitations are in
+PowerShell, the scenarios, the expected output and the limitations are in
 [Reproduce the crash-and-retry failure](#reproduce-the-crash-and-retry-failure).
 
 ## With vs. without write-guard
@@ -55,6 +55,8 @@ refunding the same order (Layer 2, below).
 | `examples/demo.ts` | `npm run demo`: five scenarios (double submit, concurrency, two partial refunds, timeouts) |
 | `examples/reconcile-stripe.md` | copy-paste pattern for the `reconcile` lookup |
 | `test/lite.test.ts` | tests for `lite.ts` (the Postgres ones need `TEST_DATABASE_URL`) |
+| `test/crash.kill.test.ts` | kills a real child process mid-`guard()` and retries (needs `TEST_DATABASE_URL`) |
+| `.github/workflows/ci.yml` | CI: typecheck, tests and both demos against Postgres 16 |
 | `docs/full-service.md` | optional reference service: webhook, worker, refund caps (does not use `lite.ts`) |
 
 ## See it work
@@ -112,66 +114,115 @@ The script also reads a `.env` file, so a `DATABASE_URL` in `.env` is used if th
 set in your shell. No local Postgres? `docker run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432
 postgres:16` gives you one at `postgres://postgres:pw@localhost:5432/postgres`.
 
-### The three scenarios
+### The scenarios
 
-All three run the same job against a fake provider that counts how many times it really executed a
-refund. The provider has no idempotency of its own, so you see what the guard does by itself.
+The script runs the same retry two times, with a different crash point each time, against a fake
+provider that counts how many times it really processed a refund. Each row is an approach a
+developer might actually choose:
 
-- **A. No protection.** The job calls the provider, then crashes before saving. The retry calls the
-  provider again.
-- **B. `guard()`, no `reconcile`.** Same crash, injected after the provider call returns and before
-  `guard()` can record the result. The retry is blocked while the dead worker's lease is live, then
-  the key becomes `in_doubt` and `fn` is never run again. The outcome is unknown and waits for a
-  person to check the provider.
-- **C. `guard()` with `reconcile`.** Same crash. When the retry finds the key in doubt it calls your
-  `reconcile` lookup, which finds the refund at the provider by approval id and settles it as
-  `reconciled`. The provider is still called once.
+- **No protection.** Call the provider, retry the job if it crashes.
+- **Provider idempotency key.** Send the same key on every attempt; the fake provider returns the
+  original refund when it sees a repeated key.
+- **Custom DB: record after success.** Skip if a "done" row exists; call the provider; insert the row.
+- **Custom DB: claim first.** Insert a "started" row; skip if one exists; call the provider.
+- **`guard()`, no `reconcile`.** The crash is injected where it hurts. After the provider: the query
+  that records the result never completes. Before the provider: `fn` never returns. The retry is
+  blocked while the dead worker's lease is live, then the key becomes `in_doubt` and `fn` is not
+  run again. The outcome waits for a person to check the provider.
+- **`guard()` with `reconcile`.** Same, but the retry calls your lookup, which finds the refund at
+  the provider by approval id and settles it as `reconciled`.
+
+The custom-database rows use an in-memory map as a stand-in for a dedupe table. A real table
+survives a crash just as the map does here, because only the worker "dies".
 
 ### Measured output
 
-This is the output of one run, against a hosted Postgres (Neon) with the real `pg` driver. The
-counts are what the script measured, not estimates:
+Output of one run against a hosted PostgreSQL (Neon) using the real `pg` driver. The same counts
+were produced on a local PostgreSQL 16. The counts are measured by the script and are
+deterministic. If your run differs, that is a bug worth reporting.
 
 ```
-Worker crashes after the provider processed the refund, before saving the result. The job is retried.
+1. Crash AFTER the provider processed the refund, before the result was saved. The job is retried.
 
-                            A. No protection   B. guard(), no reconcile          C. guard() + reconcile
-  Job attempts              2                  2                                 2
-  External executions       2                  1                                 1
-  Customer refunded twice   Yes                No                                No
-  Result after the retry    saved              in_doubt (held for an operator)   reconciled
+  Approach                          Attempts   Executions   Refunded twice   Result after the retry
+  No protection                     2          2            Yes              saved
+  Provider idempotency key          2          1            No               saved
+  Custom DB: record after success   2          2            Yes              saved
+  Custom DB: claim first            2          1            No               skipped; nobody knows if it was refunded
+  guard(), no reconcile             2          1            No               in_doubt (held for an operator)
+  guard() + reconcile               2          1            No               reconciled
 
-Measured in this run, against a fake provider with no idempotency of its own.
-  A: the retry cannot tell the first call worked, so it refunds again.
-  B: the retry is blocked. The outcome is UNKNOWN and still needs a human to check the provider.
-  C: the retry is blocked, and the reconcile lookup you supply finds the refund and settles it.
-The guard does not know what the provider did. It refuses to guess, and reconcile (or a person) establishes the answer.
+2. Crash BEFORE the provider was called. The job is retried.
 
-Checks passed: A refunded twice; B and C executed once.
+  Approach                          Attempts   Executions   Refunded twice   Result after the retry
+  No protection                     2          1            No               saved
+  Provider idempotency key          2          1            No               saved
+  Custom DB: record after success   2          1            No               saved
+  Custom DB: claim first            2          0            No               skipped; nobody knows if it was refunded
+  guard(), no reconcile             2          0            No               in_doubt (held for an operator)
+  guard() + reconcile               2          0            No               in_doubt (held for an operator)
+
+Measured in this run, against a fake provider. Executions = times the provider really processed a refund.
+  1. Without protection, or with "record after success", the retry cannot tell the first call worked and
+     refunds again. "Claim first" avoids the duplicate, but only by skipping: it cannot say whether the
+     refund happened. A provider idempotency key avoids it (while the provider still honors the key). guard() avoids it and keeps the
+     unknown outcome visible: in_doubt until an operator or your reconcile lookup settles it.
+  2. The provider's key and plain retries deliver the refund. "Claim first" silently loses it.
+     guard() also does not refund here: it cannot tell a crash before the call from one after it, so it
+     holds the key in doubt (reconcile finds nothing, and "not found" is not proof it never ran).
+     That is the price of never re-running an unknown outcome automatically.
+  Takeaways: if your provider supports idempotency keys, use them; they won here. guard() is for when it
+  does not, when the key window may have expired, for side effects that are not payments, and when you
+  want a local record plus a way to settle unknown outcomes. It does not know what the provider did,
+  and it is not exactly-once. Using both (guard + the provider's key) is the strongest setup.
+
+Checks passed (12): results match the expected pattern.
 ```
 
-The script exits with code 1 if the counts differ from this pattern. The counts are deterministic;
-column widths may differ if the labels change. If your `DATABASE_URL` has `sslmode=require`, `pg`
-prints an SSL-mode warning before the table. It is unrelated to this demo; use `sslmode=verify-full`
-to silence it.
+The script exits with code 1 if any of its 12 checks fails. If your `DATABASE_URL` has
+`sslmode=require`, `pg` prints an SSL-mode warning before the output; it is unrelated to this demo.
+
+### How to read it
+
+- **Crash after the provider:** no protection and "record after success" refund twice. "Claim
+  first" avoids the duplicate only by skipping, so it cannot tell you whether the refund happened.
+  A provider idempotency key avoids the duplicate while the provider still honors the key.
+  `guard()` avoids it and keeps the unknown outcome visible until someone or your `reconcile`
+  lookup settles it.
+- **Crash before the provider:** the provider's key and a plain retry deliver the refund. "Claim
+  first" silently loses it. `guard()` does not deliver it either: it cannot tell this crash from the
+  one above, so it holds the key in doubt, and a `reconcile` lookup finding nothing is not proof the
+  call never ran. `resolve(..., { status: "not_executed" })` after checking the provider clears it
+  for a retry. This is the price of never re-running an unknown outcome automatically.
+
+### When write-guard helps, and when it does not
+
+- **If your provider supports idempotency keys, use them.** They won both scenarios here. Send the
+  same key on every attempt, and keep it in your own records.
+- **`guard()` helps when** the provider has no idempotency key or its key window may have expired
+  (Stripe's, for example, is time-limited; check your provider), when the side effect is not a
+  payment (an email, a webhook, a ledger entry), or when you want a local record and a defined way to
+  settle unknown outcomes instead of writing that bookkeeping for each integration.
+- **Using both is strongest:** `guard()` keeps duplicates from being sent and gives you a record; the
+  provider's key lets a later retry of an unknown outcome be safe.
+- **It is not exactly-once.** See "What the guarantee is, and is not".
 
 ### Limitations
 
-- **The crash is simulated inside one process.** The database write that would record the result
-  never completes and the call is abandoned. That leaves the same database state a killed process
-  would, but it is not a real process kill.
-- **The provider is fake.** Real providers differ: some accept an idempotency key, some have
-  list endpoints that lag their own writes. In real use you would also send the same key to the
-  provider. The demo leaves that out on purpose.
-- **`guard()` does not know what the provider did.** In B it refuses to guess and the outcome is
-  unresolved until someone checks. In C the answer comes from a `reconcile` lookup that you write.
-  `found: false` from that lookup is never safe to treat as "did not happen".
-- **It shows one failure mode.** It does not cover a wrong key (see "Keys and collisions"), two
-  different approvals refunding the same order (Layer 2), or any other part of your system.
+- **The crash is simulated inside one process.** For `guard()`, the write that would record the
+  result never completes, or `fn` never returns, and the call is abandoned. That leaves the database
+  state a killed process would. `test/crash.kill.test.ts` kills a real child process.
+- **The provider is fake.** Real providers differ in how they treat idempotency keys, what they
+  return on a repeat, and how quickly their list endpoints show a new refund.
+- **`guard()` does not know what the provider did.** It refuses to guess. `found: false` from a
+  lookup is never safe to treat as "did not happen".
+- **It shows one failure mode, at two crash points.** It does not cover a wrongly built key (see
+  "Keys and collisions"), two different approvals refunding the same order (Layer 2), or any other
+  part of your system.
 - **Timing is shortened for the demo.** The lease is 400 ms so you do not wait 30 s. Real
   deployments should keep the default and size `leaseMs` to the slowest realistic call.
-- **Postgres only.** It has been run on local Postgres 16 and on Neon. Other versions and hosts are
-  untested.
+- **Postgres only.** It has been run on local PostgreSQL 16 and on a hosted PostgreSQL (Neon). Other
+  versions and hosts are untested by the script itself.
 
 ## Quick start (Path A)
 
@@ -195,7 +246,8 @@ const { status, result } = await guard({
 // status: 'executed' (we ran it) | 'replayed' (saved result) | 'reconciled' (provider confirmed it)
 ```
 
-`payments` stands for your own provider client. `fn` runs at most once per key, ever. The import path
+`payments` stands for your own provider client. After an unknown outcome `fn` is not re-run for the
+same key (see "What the guarantee is, and is not"). The import path
 assumes you copied `lite.ts` beside the calling file; if your tooling does not allow `.ts` import
 specifiers, use the extension your build expects.
 
@@ -219,21 +271,109 @@ the same key, so the second is "replayed" as the first and the customer is never
 `executed`, `replayed` and `reconciled` are returned as `status`. The rest are thrown as
 `GuardError` with that `code`.
 
-| Outcome | When | `fn` ran? |
-| --- | --- | --- |
-| `executed` | first call, `fn` succeeded and the result was recorded | yes, now |
-| `replayed` | key already completed; the saved result is returned | no |
-| `reconciled` | key was in doubt and `reconcile` found the effect at the provider | no |
-| `in_doubt` (thrown) | outcome unknown: 5xx, 408, 409, timeout, reset, crash, or `reconcile` found nothing or failed | never again automatically |
-| `in_progress` (thrown) | another call holds a live lease (`leaseMs`, default 30 s); retry shortly | not by this call |
-| `payload_mismatch` (thrown) | same key, different payload | no |
-| `terminal_failure` (thrown) | `fn` was definitively rejected before (HTTP 4xx). The first caller gets the original error; later calls get this | no |
-| `not_recorded` (thrown) | `fn` succeeded but saving the result failed; the error carries `result`; the row stays pending and goes in doubt when its lease lapses | yes, once |
+| Outcome | When | `fn` ran? | Your code should |
+| --- | --- | --- | --- |
+| `executed` | first call, `fn` succeeded and the result was recorded | yes, now | use `result` and continue |
+| `replayed` | key already completed; the saved result is returned | no | use `result` and continue (it is the same effect, not a new one) |
+| `reconciled` | key was in doubt and `reconcile` found the effect at the provider | no | use `result` and continue |
+| `in_doubt` (thrown) | outcome unknown: 5xx, 408, 409, timeout, reset, crash, or `reconcile` found nothing or failed | not re-run automatically | do **not** retry with a new key. Report "pending", alert someone, and settle it with `reconcile` or `resolve` |
+| `in_progress` (thrown) | another call holds a live lease (`leaseMs`, default 30 s) | not by this call | retry the same call shortly (job backoff, or a 503 with `Retry-After`) |
+| `payload_mismatch` (thrown) | same key, different payload | no | treat as a bug: the key is built wrong, or the approval changed. Do not retry; log it |
+| `terminal_failure` (thrown) | `fn` was definitively rejected before (HTTP 4xx other than 408, 409, 429). The first caller gets the original error; later calls get this | no | show the failure. Retrying the same key will not help. Fixed input needs a new approval and key. If the cause was outside the request (an expired API key, a missing permission), fix it, confirm the call never took effect, and clear the key with `resolve(..., { status: "not_executed" })` |
+| `not_recorded` (thrown) | `fn` succeeded but saving the result failed; the error carries `result` | yes, once | use `error.result` (the effect happened) and record it yourself. The key settles through `reconcile` or `resolve` |
 
 Two failures are not recorded as outcomes at all: a 429 or a refused connection / DNS error means
 nothing ran, so the key is released and the original error is rethrown, and a retry may run `fn`.
 Override the classification with `classifyError`. Results must survive JSON: a `Date` comes back as a
 string, on the first run too. Keep `fn` well under `leaseMs`.
+
+### How errors from `fn` are classified, and overriding it
+
+The default is conservative: it says "did not run" only when that is certain.
+
+| `fn` throws | Classified as | Effect |
+| --- | --- | --- |
+| HTTP 429, `ECONNREFUSED`, `ENOTFOUND`, `EAI_AGAIN` | `not_executed` | key released; the original error is rethrown; a retry may run `fn` |
+| HTTP 408, 409, 5xx, timeouts, resets, anything unrecognised | `in_doubt` | parked; `fn` is not re-run |
+| other HTTP 4xx, including 401 and 403 | `terminal` | recorded as final; the original error is rethrown, later calls get `terminal_failure` |
+
+**401 and 403 are terminal by default, and that is deliberate.** Providers document them as
+authentication and permission errors, but that is not the same as a guarantee that nothing ran.
+Stripe says [errors that occur before execution begins, such as an invalid API key, are not cached
+and can be retried](https://docs.stripe.com/error-low-level) once fixed. PayPal and Adyen describe
+401/403 as credential or permission problems, and PayPal's 401 can also be a risk decline (see the
+[PayPal responses](https://developer.paypal.com/api/rest/responses/) and [Adyen
+errors](https://docs.adyen.com/errors/unauthorized) pages). A proxy or gateway in front of an API
+can also return its own 401/403. The cost of guessing wrong is asymmetric: a terminal key that should
+have been retried can be cleared by an operator, while a `not_executed` that should have been
+`in_doubt` can send a duplicate refund.
+
+Two ways to deal with a 401/403 caused by a fixable configuration problem:
+
+- **After the fact:** fix the credentials, confirm the rejected call never took effect, then clear
+  the key with `resolve(pool, key, { status: "not_executed" })`. It clears terminal keys as well as
+  in-doubt ones, and never a completed one.
+- **Up front, for a provider you have verified:** pass your own classifier.
+
+```ts
+import { defaultClassifyError } from "./lite.ts";
+
+const classifyError = (e: unknown) => {
+  const status = (e as { status?: number }).status;
+  return status === 401 || status === 403 ? "not_executed" : defaultClassifyError(e);
+};
+
+await guard({ /* pool, key, payload, fn */ classifyError });
+```
+
+Only do this for a provider whose documentation says these statuses are returned before the
+operation runs, and check whether anything between you and it (a gateway, a proxy) can produce the
+same statuses after the fact. Use the same classifier in your own error handling (see
+"Handling every outcome").
+
+### Handling every outcome
+
+```ts
+import { defaultClassifyError, guard, GuardError } from "./lite.ts";
+
+async function refundOnce(approval: { id: string; orderId: string; amountCents: number }) {
+  try {
+    const { result } = await guard({ /* pool, key, payload, fn, reconcile */ });
+    return { ok: true as const, refund: result };         // executed, replayed or reconciled
+  } catch (e) {
+    if (e instanceof GuardError) {
+      switch (e.code) {
+        case "in_progress":      return { ok: false as const, retryLater: true };          // same call, shortly
+        case "in_doubt":         return { ok: false as const, pending: true };             // never a new key; alert
+        case "not_recorded":     return { ok: true as const, refund: e.result };           // it happened
+        case "terminal_failure": // rejected earlier; same key will not work
+        case "payload_mismatch": // a bug in how the key or payload is built
+          throw e;
+      }
+    }
+    // Not a GuardError: the error from `fn` itself, or a database/input error.
+    // The same classifier that guard() used says whether fn is known not to have run:
+    if (defaultClassifyError(e) === "not_executed") return { ok: false as const, retryLater: true }; // 429, refused: key released
+    throw e;                                                                                    // e.g. the first 402 decline, or a TypeError
+  }
+}
+```
+
+If you pass your own `classifyError`, use the same function in the last check.
+
+### What the guarantee is, and is not
+
+`guard()` is not exactly-once delivery. What it does: after an ambiguous outcome (timeout, 5xx,
+crash), `fn` is **never re-run automatically** for that key. `fn` can run again for the same key in
+two cases only: the provider rejected the call before processing it (429, connection refused, DNS
+failure: the key is released), or an operator clears the key with
+`resolve(..., { status: "not_executed" })`.
+
+The protection depends on things outside the library: the key must identify the action (see "Keys
+and collisions"), the row must still exist (deleting or purging `write_guard_actions` reopens the
+window), and every caller must use the same database. Anything that calls the provider without going
+through `guard()` is not covered, and the provider itself may still execute a request more than once
+if you bypass its own protections.
 
 ## In doubt: `reconcile`, cooldown and `resolve`
 
@@ -249,7 +389,8 @@ string, on the first run too. Keep `fn` well under `leaseMs`.
 - **`resolve(pool, key, { status: "not_executed" })` is a manual escape hatch.** It deletes the
   record, so the next call with that key runs `fn` again. Use it only after the provider has
   confirmed the first attempt never took effect. A status lookup that found nothing is not that
-  confirmation.
+  confirmation. It works on in-doubt keys and on terminally failed ones (for example after an
+  expired API key is replaced), and never on a completed key.
 
 ## Layer 1 vs Layer 2
 
@@ -265,7 +406,7 @@ refunded - pending approvals`), caps, and one approver per order. Both layers ar
 ```ts
 const open = await listInDoubt(pool);   // parked calls, plus running calls whose lease lapsed
 await resolve(pool, key, { status: "completed", result });   // it did happen: later calls replay result
-await resolve(pool, key, { status: "not_executed" });        // escape hatch above; returns false if the key is not open
+await resolve(pool, key, { status: "not_executed" });        // escape hatch above (in-doubt or terminal keys); false if not open
 ```
 
 Clocks: `lite.ts` takes every time from Postgres `NOW()` (leases, lapse detection, cooldown), so app
@@ -288,6 +429,13 @@ npm test                                       # everything, including the Postg
 ```
 
 (PowerShell: `$env:TEST_DATABASE_URL="..."`; bash: `TEST_DATABASE_URL=... npx vitest run test/lite.test.ts`.)
+
+`test/crash.kill.test.ts` (also Postgres-only) spawns a child process that runs `guard()`, SIGKILLs it
+at two points (after the fake provider acted, and before), and retries the same key from the
+parent. It creates one extra table, `write_guard_test_provider`, and drops it at the end.
+
+CI (`.github/workflows/ci.yml`) runs the typecheck, the whole test suite against a Postgres 16
+service container, and both demo scripts on every push and pull request.
 
 `test/lite.test.ts` creates only `write_guard_actions` and uses unique keys, but use a scratch
 database anyway: with `TEST_DATABASE_URL` set, the full service's tests delete all rows from its
